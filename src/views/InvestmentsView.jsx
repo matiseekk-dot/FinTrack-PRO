@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, RefreshCw, Search, Trash2, Pencil } from "lucide-react";
+import { ChevronRight, RefreshCw, Search, Trash2, Pencil, FileDown } from "lucide-react";
 import { Modal } from "../components/ui/Modal.jsx";
+import { PortfolioImportModal, fmtAt } from "../components/PortfolioImportModal.jsx";
+import { isManaged, isImported } from "../lib/portfolioImport.js";
 import { Input, Select } from "../components/ui/Input.jsx";
 import { Toast } from "../components/ui/Toast.jsx";
 import { useToast } from "../hooks/useToast.js";
@@ -31,6 +33,9 @@ const NAME_PH_PL = {
   realestate: "np. kawalerka na wynajem", other: "",
 };
 const kindLabel = (k) => t(`inv.kind.${k}`, KIND_PL[k]);
+// ETF-y i akcje da się śledzić sztukami albo samą wartością (np. ułamkowe akcje w Trade Republic)
+const isEquity = (k) => k === "etf" || k === "stock";
+const formMode = (f) => (isEquity(f.kind) ? (f.mode === "value" ? "value" : "units") : KINDS[f.kind].mode);
 const fmtQty = (q) => Number(q || 0).toLocaleString(getLocale(), { maximumFractionDigits: 8 });
 const pctLabel = (p) => (p == null ? "" : `${p >= 0 ? "+" : ""}${p.toLocaleString(getLocale(), { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`);
 
@@ -51,8 +56,11 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
   const [showClosed, setShowClosed] = useState(false);
   const [liveBusy, setLiveBusy] = useState(false);
   const [liveAt, setLiveAt] = useState(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const open = portfolio.filter(h => !h.closed);
+  // Ostatni import z trackera (najnowszy stan „at” wśród jego pozycji)
+  const lastImportAt = useMemo(() => portfolio.reduce((m, h) => (isManaged(h) && h.extAt && (!m || h.extAt > m) ? h.extAt : m), null), [portfolio]);
   const closed = portfolio.filter(h => h.closed);
   const totals = useMemo(() => portfolioTotals(portfolio, today), [portfolio, today, getDisplayCurrency()]);
 
@@ -107,7 +115,7 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
 
   // ── Dodawanie / edycja ───────────────────────────────────────────
   const blank = (kind = "etf") => ({
-    id: null, kind, name: "", ticker: "", platform: "", currency: getDisplayCurrency(), coinId: null, unit: "g",
+    id: null, kind, mode: KINDS[kind].mode, name: "", ticker: "", platform: "", currency: getDisplayCurrency(), coinId: null, unit: "g",
     qty: "", costMode: KINDS[kind].mode === "units" ? "avg" : "invested", avg: "", total: "", pl: "", plPct: false,
     priceMode: "unit", price: "", valueNow: "", livePrice: null, invested: "", value: "", rate: "", startDate: today,
     pastRealized: "", pastIncome: "", quote: null,
@@ -118,7 +126,7 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
     setOpenId(null);
     setForm({
       ...blank(kindOf(h)),
-      id: h.id, kind: kindOf(h), name: h.name || h.ticker || "", ticker: h.ticker || "", platform: h.platform || "",
+      id: h.id, kind: kindOf(h), mode: modeOf(h), name: h.name || h.ticker || "", ticker: h.ticker || "", platform: h.platform || "",
       currency: h.currency || "PLN", coinId: h.coinId || null, unit: h.unit || "g", quote: h.quote || null,
       qty: units && h.qty != null ? String(h.qty) : "",
       costMode: units ? "avg" : "invested",
@@ -138,13 +146,13 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
     const name = f.name.trim();
     if (!name) { showToast(t("inv.err.name", "Wpisz nazwę"), "error"); return; }
     const old = f.id != null ? portfolio.find(h => h.id === f.id) : null;
-    const mode = KINDS[f.kind].mode;
-    const live = (f.kind === "crypto" && f.coinId) || f.kind === "gold" || ((f.kind === "etf" || f.kind === "stock") && !!f.quote && canReachRestricted);
+    const mode = formMode(f);
+    const live = mode === "units" && ((f.kind === "crypto" && f.coinId) || f.kind === "gold" || (isEquity(f.kind) && !!f.quote && canReachRestricted));
     const base = {
       ...(old || {}), id: old ? old.id : newId(), kind: f.kind, mode, name,
       ticker: f.ticker.trim().toUpperCase(), platform: f.platform.trim(), currency: f.currency,
       coinId: f.kind === "crypto" ? f.coinId : null, unit: f.kind === "gold" ? f.unit : null,
-      quote: (f.kind === "etf" || f.kind === "stock") && f.quote ? f.quote : null,
+      quote: isEquity(f.kind) && mode === "units" && f.quote ? f.quote : null,
       createdAt: old?.createdAt || today, closed: false,
     };
     const r = fromBroker({ ...f, mode, livePrice: live ? f.livePrice : null });
@@ -198,7 +206,8 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
   };
 
   const remove = (h) => {
-    if (!window.confirm(t("inv.confirmDelete", "Usunąć „{name}” z portfela? Wpisy w Wpisach zostaną.").replace("{name}", h.name || h.ticker))) return;
+    const q = t("inv.confirmDelete", "Usunąć „{name}” z portfela? Wpisy w Wpisach zostaną.").replace("{name}", h.name || h.ticker);
+    if (!window.confirm(isManaged(h) ? `${q}\n\n${t("inv.imp.deleteNote", "Następny import doda ją z powrotem — na stałe usuniesz ją w trackerze.")}` : q)) return;
     setPortfolio(prev => prev.filter(x => x.id !== h.id));
     setOpenId(null);
     showToast(t("inv.toast.deleted", "Usunięto"), "error");
@@ -221,7 +230,9 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
     const s = holdingStats(h, today);
     const units = modeOf(h) === "units";
     const meta = h.closed
-      ? [h.platform, t("inv.realizedShort", "wynik {amount}").replace("{amount}", fmtCurrency(h.realized || 0, h.currency || "PLN", true))]
+      ? [h.platform, h.closedBy === "import" && !h.realized
+        ? t("inv.imp.closedMeta", "zamknięta przy imporcie {date}").replace("{date}", fmtAt(h.closedAt))
+        : t("inv.realizedShort", "wynik {amount}").replace("{amount}", fmtCurrency(h.realized || 0, h.currency || "PLN", true))]
       : units
         ? [h.platform, `${fmtQty(h.qty)} ${k === "gold" ? (h.unit === "oz" ? "oz" : "g") : (h.ticker || t("inv.pcs", "szt."))}`]
         : [h.platform, h.rate ? t("inv.rateShort", "{rate}% rocznie").replace("{rate}", String(h.rate).replace(".", ",")) : null];
@@ -257,6 +268,17 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
 
   const kindsPresent = KIND_ORDER.filter(k => open.some(h => kindOf(h) === k));
   const manualOpen = open.filter(h => !isLive(h));
+  const importBtn = (
+    <button onClick={() => setImportOpen(true)} style={{
+      width: "100%", marginTop: 12, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, background: "none",
+      border: "1px dashed #1a2744", borderRadius: 12, padding: "10px 8px", color: "#94a3b8", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit",
+    }}>
+      <FileDown size={14}/>
+      {lastImportAt
+        ? t("inv.imp.again", "Aktualizuj z importu · stan z {date}").replace("{date}", fmtAt(lastImportAt))
+        : t("inv.imp.btn", "Importuj portfel (JSON)")}
+    </button>
+  );
 
   return (
     <div style={{ padding: "0 16px" }}>
@@ -282,6 +304,7 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
               );
             })}
           </div>
+          {importBtn}
         </div>
       ) : <>
         <PeriodChips monthOnly month={ym} onMonthChange={onMonthChange}/>
@@ -365,6 +388,8 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
           {showClosed && <div style={{ ...card, padding: "0 14px" }}>{closed.map(row)}</div>}
         </>}
 
+        {importBtn}
+
         <div style={{ fontSize: 11, color: "#475569", lineHeight: 1.5, margin: "16px 2px 0" }}>
           {t("inv.footnote", "Wpłaty i wypłaty to przesunięcie pieniędzy, nie zysk. Do dochodu pobocznego liczą się dywidendy, odsetki i zysk ze sprzedaży. Ceny akcji i ETF-ów wpisujesz sam; krypto i złoto — z CoinGecko.")}
         </div>
@@ -377,6 +402,7 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
           setPortfolio={setPortfolio} book={book} showToast={showToast}/>
       )}
       {updating && <UpdatePrices list={manualOpen} today={today} setPortfolio={setPortfolio} onClose={() => setUpdating(null)} showToast={showToast}/>}
+      {importOpen && <PortfolioImportModal portfolio={portfolio} setPortfolio={setPortfolio} today={today} onClose={() => setImportOpen(false)}/>}
 
       <Toast message={toast.message} type={toast.type} visible={toast.visible}/>
     </div>
@@ -387,7 +413,15 @@ function InvestmentsView({ portfolio = [], setPortfolio, transactions = [], setT
 function HoldingForm({ form, setForm, onSave, onClose }) {
   const set = (patch) => setForm(f => ({ ...f, ...patch }));
   const K = KINDS[form.kind];
-  const units = K.mode === "units";
+  const mode = formMode(form);
+  const units = mode === "units";
+  const resetFor = (m) => ({ qty: "", avg: "", total: "", pl: "", price: "", valueNow: "", invested: "", value: "", costMode: m === "units" ? "avg" : "invested" });
+  // Między ETF a akcjami tryb zostaje; inne rodzaje mają swój
+  const switchKind = (k) => {
+    const m = isEquity(k) && isEquity(form.kind) ? mode : KINDS[k].mode;
+    set({ kind: k, mode: m, ...(m !== mode ? resetFor(m) : {}) });
+  };
+  const switchMode = (m) => { if (m !== mode) set({ mode: m, ...resetFor(m) }); };
   const [coinQ, setCoinQ] = useState("");
   const [coins, setCoins] = useState([]);
   const [coinBusy, setCoinBusy] = useState(false);
@@ -402,7 +436,7 @@ function HoldingForm({ form, setForm, onSave, onClose }) {
   };
 
   // Cena na żywo (krypto, złoto) już w formularzu — żeby od razu policzyć wynik z zysku brokera
-  const quoted = (form.kind === "etf" || form.kind === "stock") && !!(form.quote && form.quote.sym) && canReachRestricted;
+  const quoted = units && isEquity(form.kind) && !!(form.quote && form.quote.sym) && canReachRestricted;
   const live = (form.kind === "crypto" && !!form.coinId) || form.kind === "gold" || quoted;
   const liveSrc = quoted ? "Yahoo Finance" : "CoinGecko";
   // Wyszukiwanie notowania (ETF, akcje) — nazwa, ticker albo ISIN
@@ -430,7 +464,7 @@ function HoldingForm({ form, setForm, onSave, onClose }) {
   const unitLabel = form.kind === "gold" ? (form.unit === "oz" ? "oz" : "g") : t("inv.pcs", "szt.");
   const platforms = PLATFORMS[form.kind] || [];
   const cur = form.currency;
-  const r = fromBroker({ ...form, mode: K.mode, livePrice: live ? form.livePrice : null });
+  const r = fromBroker({ ...form, mode, livePrice: live ? form.livePrice : null });
   // Podgląd: koszt, wartość i wynik — do porównania z aplikacją brokera
   const preview = (() => {
     if (r.err) return null;
@@ -464,11 +498,18 @@ function HoldingForm({ form, setForm, onSave, onClose }) {
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
         {KIND_ORDER.map(k => (
           <Chip key={k} on={form.kind === k} color={KINDS[k].color}
-            onClick={() => set({ kind: k, ...(KINDS[k].mode !== K.mode ? { qty: "", avg: "", total: "", pl: "", price: "", valueNow: "", invested: "", value: "", costMode: KINDS[k].mode === "units" ? "avg" : "invested" } : {}) })}>
+            onClick={() => switchKind(k)}>
             {kindLabel(k)}
           </Chip>
         ))}
       </div>
+      {isEquity(form.kind) && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14, alignItems: "center" }}>
+          <span style={{ fontSize: 11, color: "#64748b", marginRight: 2 }}>{t("inv.mode.label", "Liczę:")}</span>
+          <Chip on={units} color={K.color} onClick={() => switchMode("units")}>{t("inv.mode.units", "sztuki × cena")}</Chip>
+          <Chip on={!units} color={K.color} onClick={() => switchMode("value")}>{t("inv.mode.value", "tylko wartość")}</Chip>
+        </div>
+      )}
 
       {form.kind === "crypto" && (
         <div style={{ marginBottom: 14 }}>
@@ -508,9 +549,9 @@ function HoldingForm({ form, setForm, onSave, onClose }) {
 
       {!(form.kind === "crypto" && form.coinId) && (
         <Input label={t("inv.nameLabel", "Nazwa")} value={form.name} onChange={e => set({ name: e.target.value })}
-          placeholder={t(`inv.namePh.${form.kind}`, NAME_PH_PL[form.kind])}/>
+          placeholder={NAME_PH_PL[form.kind] ? t(`inv.namePh.${form.kind}`, NAME_PH_PL[form.kind]) : ""}/>
       )}
-      {(form.kind === "etf" || form.kind === "stock") && (
+      {units && isEquity(form.kind) && (
         <div style={{ marginBottom: 14 }}>
           <div style={fieldLabel}>{t("inv.quote", "Notowanie na żywo (opcjonalnie)")}</div>
           {!canReachRestricted ? (
@@ -766,6 +807,10 @@ function HoldingSheet({ h, today, income, onClose, onEdit, onDelete, setPortfoli
               {t("inv.totalReturn", "Łącznie z dywidendami i sprzedażą: {amount}").replace("{amount}", fmtDisplay(all, { showSign: true }))}
             </span>;
           })()}
+          {isImported(h) && <span style={{ display: "block", color: "#64748b", marginTop: 4 }}>
+            {t("inv.imp.sheetNote", "Z importu: {when}. Ręczne zmiany nadpisze następny import.")
+              .replace("{when}", [h.extSource, h.extAt ? t("inv.imp.asOf", "stan z {date}").replace("{date}", fmtAt(h.extAt)) : null].filter(Boolean).join(", ") || "—")}
+          </span>}
         </div>
       </div>
 
